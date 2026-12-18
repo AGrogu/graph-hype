@@ -1,0 +1,286 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Весь граф MultiHopRAG</title>
+<style>
+:root { color-scheme: dark; font: 15px system-ui, sans-serif; background: #10191e; color: #eef4f3; }
+* { box-sizing: border-box; }
+body { margin: 0; }
+main { padding: clamp(14px, 2.8vw, 36px); max-width: 1800px; margin: auto; }
+header { display: flex; justify-content: space-between; align-items: flex-end; gap: 12px 24px; flex-wrap: wrap; margin-bottom: 20px; }
+h1, h2, p { margin: 0; }
+h1 { font-size: clamp(26px, 4vw, 44px); font-weight: 720; letter-spacing: -.035em; }
+h2 { font-size: 19px; margin-bottom: 5px; }
+.meta, .detail, .hint { color: #a9bfbd; }
+.meta, .hint { font-size: 13px; }
+form, .view-controls { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+form { min-width: min(100%, 320px); }
+input, button { font: inherit; color: inherit; background: #1d2b31; border: 1px solid #49635f; border-radius: 8px; padding: 8px 11px; }
+input { flex: 1; min-width: 105px; }
+button { cursor: pointer; }
+button:hover { background: #293e42; }
+form button { background: #24463d; }
+:focus-visible { outline: 2px solid #a3e6cf; outline-offset: 3px; }
+.workspace { display: grid; grid-template-columns: minmax(0, 1fr) minmax(220px, 285px); gap: 12px; }
+.stage, aside { border: 1px solid #32494a; border-radius: 13px; background: #142329; }
+.stage { position: relative; overflow: hidden; min-height: 460px; height: 72vh; }
+canvas { width: 100%; height: 100%; display: block; touch-action: none; cursor: grab; }
+canvas:active { cursor: grabbing; }
+.view-controls { position: absolute; bottom: 12px; left: 12px; }
+aside { padding: 15px; max-height: max(72vh, 460px); overflow: auto; }
+.neighbors { display: grid; gap: 7px; margin-top: 14px; }
+.entry { padding: 8px 0; border-top: 1px solid #32494a; }
+.entry button { border: 0; background: transparent; padding: 2px 0; color: #a3e6cf; text-align: left; }
+.entry button:hover, a:hover { text-decoration: underline; }
+.entry p, .entry a { font-size: 13px; color: #a9bfbd; }
+.hint { padding-top: 10px; }
+@media (max-width: 730px) { .workspace { grid-template-columns: 1fr; } .stage { min-height: 350px; height: 57vh; } aside { max-height: 360px; } }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div><h1>Весь граф MultiHopRAG</h1><p class="meta" id="totals"></p></div>
+    <form id="find" role="search"><input id="query" type="search" aria-label="Название сущности" placeholder="Например, Apple"><button>Найти</button></form>
+  </header>
+  <div class="workspace">
+    <section class="stage" aria-label="Карта графа">
+      <canvas id="map" aria-label="Карта всех узлов и рёбер MultiHopRAG"></canvas>
+      <div class="view-controls"><button id="minus" type="button" aria-label="Отдалить">−</button><button id="plus" type="button" aria-label="Приблизить">+</button><button id="reset" type="button">Весь граф</button></div>
+    </section>
+    <aside aria-label="Выбранная сущность"><h2 id="selection">Соседи узла</h2><p class="detail" id="state" aria-live="polite">Выбери узел на карте или найди его по имени.</p><div id="neighbors" class="neighbors"></div></aside>
+  </div>
+  <p class="hint">Прокрутка приближает карту. Перетаскивание перемещает её. Выбранный узел подсвечивает свои связи.</p>
+</main>
+<script type="application/json" id="payload">__GRAPH_DATA__</script>
+<script>
+(() => {
+  const { nodes, edges, relations, articles, palette } = JSON.parse(document.getElementById('payload').textContent);
+  const canvas = document.getElementById('map');
+  const context = canvas.getContext('2d');
+  const items = document.getElementById('neighbors');
+  const heading = document.getElementById('selection');
+  const state = document.getElementById('state');
+  const query = document.getElementById('query');
+  const format = number => number.toLocaleString('ru-RU');
+  const incident = nodes.map(() => []);
+  edges.forEach(edge => { incident[edge[0]].push(edge); if (edge[0] !== edge[1]) incident[edge[1]].push(edge); });
+  const names = nodes.map(node => node[0].toLocaleLowerCase());
+  const bounds = nodes.reduce(([xmin, ymin, xmax, ymax], [, , x, y]) => [Math.min(xmin, x), Math.min(ymin, y), Math.max(xmax, x), Math.max(ymax, y)], [Infinity, Infinity, -Infinity, -Infinity]);
+  document.getElementById('totals').textContent = `Узлов: ${format(nodes.length)} · Рёбер: ${format(edges.length)}`;
+  let width, height, density, scale, fit, centerX, centerY, active = -1, adjacent = new Set(), namedNeighbors = [], frame = 0, pointer;
+  const x = node => (node[2] - centerX) * scale + width / 2;
+  const y = node => (node[3] - centerY) * scale + height / 2;
+  const visible = (px, py, margin = 4) => px >= -margin && px <= width + margin && py >= -margin && py <= height + margin;
+  function inspect(edgeList, stroke, weight) {
+    context.beginPath();
+    for (const [left, right] of edgeList) {
+      const a = nodes[left], b = nodes[right];
+      const ax = x(a), ay = y(a), bx = x(b), by = y(b);
+      if ((ax < 0 && bx < 0) || (ay < 0 && by < 0) || (ax > width && bx > width) || (ay > height && by > height)) continue;
+      context.moveTo(ax, ay);
+      context.lineTo(bx, by);
+    }
+    context.strokeStyle = stroke;
+    context.lineWidth = weight;
+    context.stroke();
+  }
+  function draw() {
+    frame = 0;
+    context.setTransform(density, 0, 0, density, 0, 0);
+    context.clearRect(0, 0, width, height);
+    inspect(edges, active < 0 ? '#7ba6a458' : '#7ba6a429', .55);
+    if (active >= 0) inspect(incident[active], '#b1f0d7b8', 1.15);
+    context.globalAlpha = active < 0 ? .8 : .3;
+    for (const [index, color] of palette.entries()) {
+      context.fillStyle = color;
+      context.beginPath();
+      for (const node of nodes) {
+        if (node[5] !== index) continue;
+        const px = x(node), py = y(node);
+        if (!visible(px, py)) continue;
+        const radius = Math.min(7, (.65 + Math.log1p(node[4]) * .23) * Math.max(.85, Math.sqrt(scale / fit) * .75));
+        context.moveTo(px + radius, py);
+        context.arc(px, py, radius, 0, 2 * Math.PI);
+      }
+      context.fill();
+    }
+    context.globalAlpha = 1;
+    if (active < 0) return;
+    context.fillStyle = '#acf0d7';
+    context.beginPath();
+    for (const id of adjacent) {
+      const px = x(nodes[id]), py = y(nodes[id]);
+      if (!visible(px, py)) continue;
+      context.moveTo(px + 2.8, py);
+      context.arc(px, py, 2.8, 0, 2 * Math.PI);
+    }
+    context.fill();
+    const px = x(nodes[active]), py = y(nodes[active]);
+    if (scale >= fit * 2.5) {
+      const occupied = [[px - 8, py - 17, px + 22 + context.measureText(nodes[active][0]).width, py + 12]];
+      context.font = '12px system-ui';
+      context.fillStyle = '#d5ebe4';
+      context.strokeStyle = '#142329';
+      context.lineWidth = 3;
+      for (const id of namedNeighbors) {
+        if (id === active) continue;
+        const node = nodes[id];
+        const left = x(node) + 6, baseline = y(node) + 4;
+        const right = left + context.measureText(node[0]).width + 4;
+        const top = baseline - 14, bottom = baseline + 5;
+        if (left < 0 || right > width || top < 0 || bottom > height) continue;
+        if (occupied.some(([a, b, c, d]) => left < c && right > a && top < d && bottom > b)) continue;
+        occupied.push([left, top, right, bottom]);
+        context.strokeText(node[0], left, baseline);
+        context.fillText(node[0], left, baseline);
+      }
+    }
+    if (!visible(px, py, 80)) return;
+    context.fillStyle = '#faffc4';
+    context.beginPath();
+    context.arc(px, py, 6, 0, 2 * Math.PI);
+    context.fill();
+    context.font = '600 14px system-ui';
+    context.lineWidth = 4;
+    context.strokeStyle = '#142329';
+    context.strokeText(nodes[active][0], px + 11, py + 5);
+    context.fillText(nodes[active][0], px + 11, py + 5);
+  }
+  function refresh() { if (!frame) frame = requestAnimationFrame(draw); }
+  function reset() {
+    active = -1;
+    scale = fit;
+    centerX = (bounds[0] + bounds[2]) / 2;
+    centerY = (bounds[1] + bounds[3]) / 2;
+    heading.textContent = 'Соседи узла';
+    state.textContent = 'Выбери узел на карте или найди его по имени.';
+    items.replaceChildren();
+    query.value = '';
+    refresh();
+  }
+  function zoom(next, px = width / 2, py = height / 2) {
+    next = Math.max(fit * .6, Math.min(fit * 160, next));
+    centerX += (px - width / 2) * (1 / scale - 1 / next);
+    centerY += (py - height / 2) * (1 / scale - 1 / next);
+    scale = next;
+    refresh();
+  }
+  function select(id, recenter) {
+    active = id;
+    const node = nodes[id];
+    if (recenter) { centerX = node[2]; centerY = node[3]; scale = Math.max(scale, fit * 7); }
+    const neighbors = new Map();
+    for (const edge of incident[id]) {
+      const neighbor = edge[0] === id ? edge[1] : edge[0];
+      if (!neighbors.has(neighbor)) neighbors.set(neighbor, []);
+      neighbors.get(neighbor).push(edge);
+    }
+    const ranked = [...neighbors].sort((a, b) => Math.max(...b[1].map(edge => edge[3])) - Math.max(...a[1].map(edge => edge[3])) || nodes[a[0]][0].localeCompare(nodes[b[0]][0]));
+    adjacent = new Set(neighbors.keys());
+    namedNeighbors = ranked.slice(0, 18).map(([neighbor]) => neighbor);
+    heading.textContent = node[0];
+    state.textContent = `${node[1]} · Соседей: ${format(neighbors.size)} · Рёбер: ${format(incident[id].length)}`;
+    items.replaceChildren();
+    const batchButton = document.createElement('button');
+    batchButton.type = 'button';
+    batchButton.textContent = 'Показать ещё';
+    let offset = 0;
+    function appendBatch() {
+      for (const [neighbor, ties] of ranked.slice(offset, offset + 24)) {
+        const row = document.createElement('div');
+        row.className = 'entry';
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.textContent = nodes[neighbor][0];
+        button.addEventListener('click', () => select(neighbor, true));
+        const kinds = document.createElement('p');
+        kinds.textContent = ties.map(edge => relations[edge[2]] === 'co_occurs_with' ? `Совместное упоминание (${edge[3]})` : `${edge[0] === id ? '→' : '←'} ${relations[edge[2]]} (${edge[3]})`).join(' · ');
+        row.append(button, kinds);
+        const [title, url] = articles[ties.reduce((a, b) => a[3] >= b[3] ? a : b)[4]];
+        if (/^https?:\/\//i.test(url)) {
+          const link = document.createElement('a');
+          link.href = url;
+          link.target = '_blank';
+          link.rel = 'noopener noreferrer';
+          link.textContent = title;
+          row.append(link);
+        }
+        items.insertBefore(row, batchButton);
+      }
+      offset += 24;
+      batchButton.hidden = offset >= ranked.length;
+    }
+    items.append(batchButton);
+    batchButton.addEventListener('click', appendBatch);
+    appendBatch();
+    refresh();
+  }
+  document.getElementById('find').addEventListener('submit', event => {
+    event.preventDefault();
+    const value = query.value.trim().toLocaleLowerCase();
+    if (!value) return;
+    let id = names.indexOf(value);
+    if (id === -1) {
+      names.forEach((name, i) => { if (name.includes(value) && (id === -1 || nodes[i][4] > nodes[id][4])) id = i; });
+    }
+    if (id === -1) { state.textContent = 'Сущность с таким названием не найдена.'; return; }
+    select(id, true);
+  });
+  document.getElementById('reset').addEventListener('click', reset);
+  document.getElementById('plus').addEventListener('click', () => zoom(scale * 1.6));
+  document.getElementById('minus').addEventListener('click', () => zoom(scale / 1.6));
+  canvas.addEventListener('wheel', event => {
+    event.preventDefault();
+    const px = event.clientX - canvas.getBoundingClientRect().left;
+    const py = event.clientY - canvas.getBoundingClientRect().top;
+    const delta = event.deltaY * (event.deltaMode ? 15 : 1);
+    zoom(scale * Math.exp(-Math.max(-160, Math.min(160, delta)) * .004), px, py);
+  }, { passive: false });
+  canvas.addEventListener('pointerdown', event => {
+    if (!event.isPrimary || event.button !== 0) return;
+    pointer = { id: event.pointerId, x: event.clientX, y: event.clientY, movement: 0 };
+    canvas.setPointerCapture(event.pointerId);
+  });
+  canvas.addEventListener('pointermove', event => {
+    if (pointer?.id !== event.pointerId) return;
+    const dx = event.clientX - pointer.x, dy = event.clientY - pointer.y;
+    centerX -= dx / scale;
+    centerY -= dy / scale;
+    pointer.x = event.clientX;
+    pointer.y = event.clientY;
+    pointer.movement += Math.hypot(dx, dy);
+    refresh();
+  });
+  canvas.addEventListener('pointerup', event => {
+    if (pointer?.id !== event.pointerId) return;
+    const wasClick = pointer.movement < 5;
+    pointer = null;
+    if (!wasClick) return;
+    const rect = canvas.getBoundingClientRect();
+    const px = event.clientX - rect.left, py = event.clientY - rect.top;
+    let closest = -1, distance = 10;
+    nodes.forEach((node, id) => {
+      const current = Math.hypot(px - x(node), py - y(node));
+      if (current < distance) { closest = id; distance = current; }
+    });
+    if (closest >= 0) select(closest, false);
+  });
+  canvas.addEventListener('pointercancel', () => { pointer = null; });
+  new ResizeObserver(() => {
+    width = canvas.clientWidth;
+    height = canvas.clientHeight;
+    density = Math.min(devicePixelRatio || 1, 2);
+    const previous = fit;
+    fit = .92 * Math.min(width / Math.max(1, bounds[2] - bounds[0]), height / Math.max(1, bounds[3] - bounds[1]));
+    canvas.width = Math.round(width * density);
+    canvas.height = Math.round(height * density);
+    if (!previous) reset();
+    else { scale *= fit / previous; refresh(); }
+  }).observe(canvas);
+})();
+</script>
+</body>
+</html>
